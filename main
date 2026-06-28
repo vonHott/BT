@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+================================================================================
+CRH V3 — BACKTESTER  (traduccion fiel del .ftindex de moomoo a Python/pandas)
+================================================================================
+
+QUE HACE
+--------
+Reconstruye la logica de tu indicador "CRH V3 - Carlos Reinaldo Hybrido" sobre
+datos historicos OHLCV y mide lo que el chart NO te dice: expectancy real,
+profit factor, drawdown y distribucion de R, desglosado POR GATILLO y POR BANDA.
+
+QUE NO HACE (leelo)
+-------------------
+- No predice el futuro. Mide comportamiento historico sobre los datos que le des.
+- Datos sinteticos = solo para verificar que el motor corre. NO sacan conclusiones.
+- Asume long-only, una posicion base por trade (los ADD se registran pero no se
+  dimensionan en el P&L en esta version). Sin comisiones salvo --slippage_bps.
+
+MAPEO MyLanguage -> pandas  (para que puedas auditarlo contra tu .ftindex)
+--------------------------------------------------------------------------
+  REF(X,n)        -> X.shift(n)
+  MA(X,n)         -> X.rolling(n).mean()
+  EMA(X,n)        -> X.ewm(span=n, adjust=False).mean()
+  SMA(X,N,M)      -> X.ewm(alpha=M/N, adjust=False).mean()   (Wilder si M=1)
+  STD(X,n)        -> X.rolling(n).std(ddof=0)                 (poblacional, estilo BB)
+  SUM/HHV/LLV     -> rolling sum/max/min
+  COUNT(c,n)      -> c.rolling(n).sum()
+  CROSS(A,B)      -> (A>B) & (A.shift(1)<=B.shift(1))
+  IF(c,a,b)       -> np.where(c,a,b)
+  VALUEWHEN(c,X)  -> X anclado al ultimo c==True (se resuelve en el loop de estado)
+  BARSLAST(c)     -> barras desde el ultimo c==True (loop de estado)
+
+DIFERENCIA vs TU SCRIPT (mejora de robustez, no de logica)
+----------------------------------------------------------
+Las divisiones de ADX (PDI+MDI) y de RSV (HHV-LLV) estan protegidas: si el
+denominador es 0 (accion halteada/seca) el valor pasa a NaN y la condicion da
+False, en vez de ensuciar la lectura. Tu .ftindex hoy NO tiene esa guarda.
+
+USO
+---
+  python crh_backtest.py --csv ruta.csv
+  python crh_backtest.py --csv ruta.csv --fill next_open      # honesto, sin lookahead
+  python crh_backtest.py --csv ruta.csv --stop_intrabar       # stop contra LOW (mas duro)
+  python crh_backtest.py --csv ruta.csv --slippage_bps 5 --split 0.7 --out trades.csv
+  python crh_backtest.py                                      # sintetico (smoke test)
+
+CSV: columnas date/open/high/low/close/volume (nombres flexibles, ordena por fecha).
+================================================================================
+"""
+
+import argparse
+import sys
+import numpy as np
+import pandas as pd
+
+WARMUP = 210  # barras de calentamiento (EMA200 / rolling) antes de operar
+
+
+# ----------------------------------------------------------------------------- #
+# 1. CARGA DE DATOS
+# ----------------------------------------------------------------------------- #
+def _find_col(cols, *cands):
+    low = {c.lower().strip(): c for c in cols}
+    for cand in cands:
+        if cand in low:
+            return low[cand]
+    return None
+
+
+def load_csv(path):
+    df = pd.read_csv(path)
+    cols = list(df.columns)
+    cmap = {
+        "date":  _find_col(cols, "date", "time", "datetime", "timestamp", "fecha"),
+        "open":  _find_col(cols, "open", "o", "apertura"),
+        "high":  _find_col(cols, "high", "h", "max", "maximo"),
+        "low":   _find_col(cols, "low", "l", "min", "minimo"),
+        "close": _find_col(cols, "close", "c", "cierre", "adj close", "adj_close"),
+        "vol":   _find_col(cols, "volume", "vol", "v", "volumen"),
+    }
+    missing = [k for k, v in cmap.items() if v is None and k != "vol"]
+    if missing:
+        sys.exit(f"ERROR: faltan columnas {missing}. Encontradas: {cols}")
+    out = pd.DataFrame({
+        "date":  pd.to_datetime(df[cmap["date"]]),
+        "open":  pd.to_numeric(df[cmap["open"]],  errors="coerce"),
+        "high":  pd.to_numeric(df[cmap["high"]],  errors="coerce"),
+        "low":   pd.to_numeric(df[cmap["low"]],   errors="coerce"),
+        "close": pd.to_numeric(df[cmap["close"]], errors="coerce"),
+    })
+    out["vol"] = (pd.to_numeric(df[cmap["vol"]], errors="coerce")
+                  if cmap["vol"] else 1.0)
+    out = out.dropna(subset=["open", "high", "low", "close"]).sort_values("date")
+    return out.reset_index(drop=True)
+
+
+def load_yfinance(ticker, period="10y", interval="1d"):
+    """Descarga OHLCV desde Yahoo (corre en TU maquina; requiere: pip install yfinance).
+    No funciona dentro del sandbox de Claude por restriccion de red — usalo localmente."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        sys.exit("ERROR: falta yfinance. Instala con:  pip install yfinance")
+    raw = yf.download(ticker, period=period, interval=interval,
+                      auto_adjust=False, progress=False)
+    if raw is None or len(raw) == 0:
+        sys.exit(f"ERROR: Yahoo no devolvio datos para '{ticker}'.")
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw = raw.reset_index()
+    out = pd.DataFrame({
+        "date":  pd.to_datetime(raw["Date"]),
+        "open":  pd.to_numeric(raw["Open"],  errors="coerce"),
+        "high":  pd.to_numeric(raw["High"],  errors="coerce"),
+        "low":   pd.to_numeric(raw["Low"],   errors="coerce"),
+        "close": pd.to_numeric(raw["Close"], errors="coerce"),
+        "vol":   pd.to_numeric(raw["Volume"], errors="coerce"),
+    })
+    return out.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+
+
+def make_synthetic(n=1600, seed=7):
+    """Datos sinteticos con regimenes bull/bear/chop. SOLO smoke test."""
+    rng = np.random.default_rng(seed)
+    drifts = []
+    while len(drifts) < n:
+        regime = rng.choice([0.0009, -0.0007, 0.0001])  # bull / bear / chop
+        length = rng.integers(40, 140)
+        vol = rng.uniform(0.010, 0.028)
+        drifts.append((regime, vol, length))
+    rets = []
+    for d, v, L in drifts:
+        rets.extend(rng.normal(d, v, L))
+    rets = np.array(rets[:n])
+    close = 100 * np.exp(np.cumsum(rets))
+    high = close * (1 + np.abs(rng.normal(0, 0.006, n)))
+    low = close * (1 - np.abs(rng.normal(0, 0.006, n)))
+    openp = np.r_[close[0], close[:-1]] * (1 + rng.normal(0, 0.002, n))
+    high = np.maximum.reduce([high, close, openp])
+    low = np.minimum.reduce([low, close, openp])
+    vol = np.abs(rng.normal(1_000_000, 300_000, n)) * (1 + 3 * np.abs(rets))
+    dates = pd.bdate_range("2018-01-01", periods=n)
+    return pd.DataFrame({"date": dates, "open": openp, "high": high,
+                         "low": low, "close": close, "vol": vol})
+
+
+# ----------------------------------------------------------------------------- #
+# 2. INDICADORES (vectorizado, fiel al .ftindex)
+# ----------------------------------------------------------------------------- #
+def _safe_div(a, b):
+    b = b.replace(0, np.nan)
+    return a / b
+
+
+def compute_indicators(df):
+    C, H, L, V = df["close"], df["high"], df["low"], df["vol"]
+    d = pd.DataFrame(index=df.index)
+
+    # --- 1. Banda por volatilidad ---
+    ret_v = (C - C.shift(1)) / C.shift(1) * 100
+    beta_smooth = ret_v.rolling(60).std(ddof=0).rolling(20).mean()
+    d["banda_pre"] = np.where(beta_smooth < 1.0, 1, np.where(beta_smooth < 1.8, 2, 3))
+
+    # --- 2. Medias ---
+    MA20 = C.ewm(span=20, adjust=False).mean()
+    MA50 = C.ewm(span=50, adjust=False).mean()
+    MA200 = C.ewm(span=200, adjust=False).mean()
+    d["MA20"], d["MA50"], d["MA200"] = MA20, MA50, MA200
+    MA20_UP = MA20 > MA20.shift(1)
+    MA50_SUBE = MA50 > MA50.shift(3)
+    EMA200_BAJA = MA200 < MA200.shift(1)
+    es_baj_crit = (C < MA200) & EMA200_BAJA & (C < MA20)
+    d["es_baj_crit"] = es_baj_crit
+    d["en_tendencia"] = (((C > MA50) & MA50_SUBE & (MA50 > MA200))
+                         .rolling(5).sum() >= 3)
+    d["tend_viva_macro"] = (C > MA50) & MA20_UP
+    d["MA20_UP"], d["MA50_SUBE"] = MA20_UP, MA50_SUBE
+
+    # --- 3. ATR Wilder ---
+    tr1 = np.maximum(H - L, (H - C.shift(1)).abs())
+    TR = np.maximum(tr1, (L - C.shift(1)).abs())
+    d["ATR"] = TR.ewm(alpha=1 / 14, adjust=False).mean()
+
+    # --- 4. ADX (largo y corto) ---
+    HD = H - H.shift(1)
+    LD = L.shift(1) - L
+    dmp = pd.Series(np.where((HD > 0) & (HD > LD), HD, 0.0), index=df.index)
+    dmm = pd.Series(np.where((LD > 0) & (LD > HD), LD, 0.0), index=df.index)
+    tr14 = TR.rolling(14).sum()
+    PDI = _safe_div(dmp.rolling(14).sum() * 100, tr14)
+    MDI = _safe_div(dmm.rolling(14).sum() * 100, tr14)
+    d["PDI"], d["MDI"] = PDI, MDI
+    d["ADX"] = _safe_div((PDI - MDI).abs() * 100, (PDI + MDI)).rolling(9).mean()
+
+    tr6 = TR.rolling(6).sum()
+    PDI_A = _safe_div(dmp.rolling(6).sum() * 100, tr6)
+    MDI_A = _safe_div(dmm.rolling(6).sum() * 100, tr6)
+    d["PDI_A"], d["MDI_A"] = PDI_A, MDI_A
+    ADX_A = _safe_div((PDI_A - MDI_A).abs() * 100, (PDI_A + MDI_A)).rolling(6).mean()
+    d["ADX_A"] = ADX_A
+    d["ADX_A_ACCEL"] = (ADX_A > ADX_A.shift(1)) & (ADX_A.shift(1) > ADX_A.shift(2))
+
+    # --- 5. KDJ ---
+    llv9, hhv9 = L.rolling(9).min(), H.rolling(9).max()
+    rsv = _safe_div((C - llv9) * 100, (hhv9 - llv9))
+    KVAL = rsv.ewm(alpha=1 / 3, adjust=False).mean()
+    DVAL = KVAL.ewm(alpha=1 / 3, adjust=False).mean()
+    J = 3 * KVAL - 2 * DVAL
+    d["J"], d["KVAL"] = J, KVAL
+    d["GIRO_J"] = J > J.shift(1)
+    d["CROSS_KD"] = (KVAL > DVAL) & (KVAL.shift(1) <= DVAL.shift(1))
+
+    # --- 6. MACD ---
+    DIF = C.ewm(span=12, adjust=False).mean() - C.ewm(span=26, adjust=False).mean()
+    DEA = DIF.ewm(span=9, adjust=False).mean()
+    HISTO = DIF - DEA
+    d["DIF"], d["DEA"], d["HISTO"] = DIF, DEA, HISTO
+    d["GIRO_MACD"] = (HISTO > HISTO.shift(1)) & (HISTO.shift(1) <= HISTO.shift(2))
+    macd_conv_alci = (HISTO < 0) & (HISTO > HISTO.shift(1)) & (HISTO > HISTO.shift(2))
+    d["tend_viva"] = (((DIF > 0) | macd_conv_alci) & MA20_UP &
+                      (PDI > MDI) & (C > MA50))
+
+    # --- 7. RSI nativo ---
+    LC = C.shift(1)
+    up = np.maximum(C - LC, 0).rolling(14).sum()
+    dn = np.maximum(LC - C, 0).rolling(14).sum()
+    d["OSC"] = _safe_div(up * 100, (up + dn))
+
+    # --- 8. Bollinger ---
+    BB_MID = C.rolling(20).mean()
+    BB_STD = C.rolling(20).std(ddof=0)
+    d["BB_MID"] = BB_MID
+    d["BB_DN"] = BB_MID - 2 * BB_STD
+
+    # --- 9. Volumen ---
+    VMA = V.rolling(20).mean()
+    d["VOL_OK"] = V > VMA * 1.02
+    d["VOL_MED"] = V > VMA * 1.2
+    d["VOL_ALT"] = V > VMA * 1.4
+    d["VOL_SOFT"] = V > VMA * 0.88
+    d["VOL_SECO"] = V < VMA * 0.80
+
+    # --- 11. Gatillos de entrada ---
+    GIRO_J, OSC, J_, GIRO_MACD = d["GIRO_J"], d["OSC"], J, d["GIRO_MACD"]
+    VOL_OK, VOL_SOFT = d["VOL_OK"], d["VOL_SOFT"]
+    adx_req = np.where(es_baj_crit, 28, np.where(d["banda_pre"] == 3, 22, 18))
+
+    MA50_ALCISTA = MA50 > MA50.shift(5)
+    venia = (C.shift(1) > MA50).rolling(3).sum() >= 2
+    MA200_PS = MA200 >= MA200.shift(3)
+
+    d["S_PULL"] = ((L < MA50 * 1.015) & (C > MA50 * 0.985) & GIRO_J & VOL_OK &
+                   MA50_ALCISTA & venia)
+    d["S_IMPU"] = ((C > H.rolling(5).max().shift(1)) & (d["ADX"] > adx_req) &
+                   MA20_UP & GIRO_J & VOL_OK)
+    d["S_BOLL"] = ((L.shift(1) <= d["BB_DN"]) & (C > d["BB_DN"]) & GIRO_J &
+                   GIRO_MACD & VOL_SOFT)
+    d["S_SUELO"] = ((OSC < 35) & (J_ < 25) & (C > L.shift(1)) & GIRO_MACD & VOL_SOFT)
+    d["S_MACD_CROSS"] = (((DIF > DEA) & (DIF.shift(1) <= DEA.shift(1))) &
+                         (HISTO > HISTO.shift(1)) & MA20_UP & VOL_OK)
+    d["S_EARLY"] = ((OSC < 40) & (J_ < 30) & d["CROSS_KD"] & MA20_UP & VOL_SOFT)
+    d["S_CONT"] = ((C > H.rolling(10).max().shift(1)) & (C > MA50) &
+                   MA50_SUBE & GIRO_J)
+    d["S_REBOTE_MA200"] = ((L <= MA200 * 1.01) & (C > MA200) & (C > L.shift(1)) &
+                           GIRO_J & MA20_UP & MA200_PS & VOL_OK)
+
+    all8 = (d["S_PULL"] | d["S_IMPU"] | d["S_BOLL"] | d["S_SUELO"] |
+            d["S_MACD_CROSS"] | d["S_EARLY"] | d["S_CONT"] | d["S_REBOTE_MA200"])
+    vol_set = (d["S_IMPU"] | d["S_BOLL"] | d["S_SUELO"] | d["S_MACD_CROSS"] |
+               d["S_CONT"] | d["S_REBOTE_MA200"])
+    b_raw = (((d["banda_pre"] == 1) & all8) | ((d["banda_pre"] == 2) & all8) |
+             ((d["banda_pre"] == 3) & vol_set))
+    d["B_SIGNAL"] = b_raw & (~b_raw.shift(1).fillna(False))
+
+    # precomputos para el loop de estado
+    d["FLEX2"] = L.rolling(2).min().shift(1)
+    d["FLEX4"] = L.rolling(4).min().shift(1)
+    d["LLV2_SHIFT"] = L.rolling(2).min().shift(1)
+    velocidad = (C - C.shift(3)) / C.shift(3) * 100
+    d["RALLY_RAPIDO"] = velocidad > 3.0
+
+    return d
+
+
+# Gatillos que se etiquetan por trade
+TRIGGERS = ["S_PULL", "S_IMPU", "S_BOLL", "S_SUELO",
+            "S_MACD_CROSS", "S_EARLY", "S_CONT", "S_REBOTE_MA200"]
+
+
+# ----------------------------------------------------------------------------- #
+# 3. MAQUINA DE ESTADO (path-dependent: anclas, trailing, latches, salidas)
+# ----------------------------------------------------------------------------- #
+def run_state_machine(df, d, fill="close", stop_intrabar=False, slip_bps=0.0):
+    n = len(df)
+    O = df["open"].values
+    H = df["high"].values
+    L = df["low"].values
+    C = df["close"].values
+
+    g = {k: d[k].values for k in d.columns}  # arrays
+    trig_arr = {t: d[t].values for t in TRIGGERS}
+    slip = slip_bps / 10000.0
+
+    trades = []
+    in_pos = False
+    # estado del trade (acumulado, no re-ancla)
+    t_entry_i = t_entry_px = t_risk = t_band = None
+    t_trigs = None
+    # estado del anclaje (re-ancla si B_SIGNAL dispara intra-trade)
+    a_i = a_eprice = a_atr = a_band = None
+    a_sl_final = None
+    highs_since_anchor = []
+    hh_anchor = None
+    tp1_level = be_level = None
+    tp1_latch = be_latch = False
+
+    def band_params(band):
+        sl_mult = {1: 1.3, 2: 1.5, 3: 1.8}[band]
+        m_base = {1: 1.8, 2: 2.1, 3: 2.4}[band]
+        m_decay = {1: 0.05, 2: 0.04, 3: 0.03}[band]
+        m_min = {1: 1.2, 2: 1.4, 3: 1.6}[band]
+        tp1_mult = {1: 1.6, 2: 2.0, 3: 2.5}[band]
+        adx_lim = {1: 18, 2: 20, 3: 22}[band]
+        dias_max = {1: 28, 2: 22, 3: 16}[band]
+        return sl_mult, m_base, m_decay, m_min, tp1_mult, adx_lim, dias_max
+
+    def set_anchor(i):
+        nonlocal a_i, a_eprice, a_atr, a_band, a_sl_final
+        nonlocal highs_since_anchor, hh_anchor, tp1_level, be_level
+        nonlocal tp1_latch, be_latch
+        a_i = i
+        a_eprice = C[i]
+        a_atr = g["ATR"][i]
+        a_band = int(g["banda_pre"][i])
+        sl_mult, *_rest, tp1_mult, _adxl, _dmax = band_params(a_band)
+        sl_duro = a_eprice - a_atr * sl_mult
+        sl_pre = max(sl_duro, a_eprice * 0.97)
+        a_sl_final = min(sl_pre, a_eprice * 0.999)
+        highs_since_anchor = [H[i]]
+        hh_anchor = H[i]
+        tp1_level = a_eprice + a_atr * tp1_mult
+        be_level = a_eprice + a_atr * tp1_mult * 0.6
+        tp1_latch = False
+        be_latch = False
+
+    def compute_stop(i):
+        """STOP_FINAL del bar i con el anclaje vigente."""
+        band = a_band
+        sl_mult, m_base, m_decay, m_min, tp1_mult, adx_lim, dias_max = band_params(band)
+        dur = i - a_i
+        # multiplicador trailing con decay
+        m_raw = max(m_base - dur * m_decay, m_min)
+        mult_t = m_raw * 0.85 if bool(g["es_baj_crit"][i]) else m_raw
+        mult_zona = mult_t * 0.45 if tp1_latch else mult_t
+        # ventana HHV capada dentro del trade
+        cap = 6 if bool(g["RALLY_RAPIDO"][i]) else 4
+        limit_dur = min(dur + 1, cap)
+        hhv_win = max(highs_since_anchor[-limit_dur:])
+        trailing_raw = hhv_win - g["ATR"][i] * mult_zona
+        trailing = trailing_raw if dur >= 2 else a_sl_final
+        # piso MA20
+        if bool(g["tend_viva_macro"][i]):
+            trailing = max(trailing, g["MA20"][i] * 0.98)
+        # stop por momentum
+        flex = g["FLEX4"][i] if bool(g["RALLY_RAPIDO"][i]) else g["FLEX2"][i]
+        if bool(g["tend_viva_macro"][i]):
+            trailing_mom = trailing
+        else:
+            trailing_mom = max(trailing, flex) if not np.isnan(flex) else trailing
+        # piso MA50 post-BE
+        if be_latch:
+            piso = g["MA50"][i] if trailing_mom > g["MA50"][i] else a_sl_final
+        else:
+            piso = a_sl_final
+        base_stop = max(trailing_mom, piso) if bool(g["en_tendencia"][i]) else trailing_mom
+        return max(base_stop, a_sl_final)
+
+    def exit_check(i, stop_final):
+        band = a_band
+        _sl, _mb, _md, _mm, tp1_mult, adx_lim, dias_max = band_params(band)
+        dur = i - a_i
+        # stop hit (close o intrabar)
+        if stop_intrabar:
+            stop_hit = L[i] < stop_final
+        else:
+            stop_hit = C[i] < stop_final
+        v_agota = tp1_latch and (C[i] < g["LLV2_SHIFT"][i])
+        sin_avance = ((dur >= dias_max) and
+                      (hh_anchor < a_eprice + a_atr * 0.6) and
+                      bool(g["VOL_SECO"][i]) and not bool(g["tend_viva"][i]))
+        adx_agota = ((g["ADX"][i] < adx_lim) and (g["ADX"][i] < g["ADX"][i - 2]) and
+                     (C[i] < g["BB_MID"][i])) if i >= 2 else False
+        macd_rev = ((g["HISTO"][i] < 0) and (g["HISTO"][i] < g["HISTO"][i - 1]) and
+                    (g["HISTO"][i - 1] < g["HISTO"][i - 2])) if i >= 2 else False
+        macd_giro_n = (macd_rev and (g["DIF"][i] < g["DEA"][i]) and
+                       (g["DIF"][i] < g["DIF"][i - 1])) if i >= 1 else False
+        salida_macd = (be_latch and macd_giro_n and (C[i] < g["BB_MID"][i]) and
+                       (g["DIF"][i] < 0))
+        hit = stop_hit or v_agota or sin_avance or adx_agota or salida_macd
+        reason = None
+        if hit:
+            if stop_hit:        reason = "STOP"
+            elif v_agota:       reason = "V_AGOTA"
+            elif adx_agota:     reason = "ADX_AGOTA"
+            elif salida_macd:   reason = "SALIDA_MACD"
+            elif sin_avance:    reason = "SIN_AVANCE"
+        return hit, (stop_final if stop_hit else C[i]), reason
+
+    def close_trade(i, raw_exit_px, reason):
+        nonlocal in_pos
+        if fill == "next_open" and i + 1 < n:
+            ex_px = O[i + 1] * (1 - slip)
+            ex_i = i + 1
+        else:
+            ex_px = (raw_exit_px if reason == "STOP" else C[i]) * (1 - slip)
+            ex_i = i
+        pnl = ex_px - t_entry_px
+        trades.append({
+            "entry_date": df["date"].iloc[t_entry_i],
+            "exit_date": df["date"].iloc[ex_i],
+            "band": t_band,
+            "entry_px": t_entry_px,
+            "exit_px": ex_px,
+            "risk": t_risk,
+            "pnl": pnl,
+            "R": pnl / t_risk if t_risk and t_risk > 0 else np.nan,
+            "bars": ex_i - t_entry_i,
+            "reason": reason,
+            **{t: bool(t_trigs[t]) for t in TRIGGERS},
+        })
+        in_pos = False
+
+    for i in range(n):
+        if i < WARMUP:
+            continue
+
+        if in_pos:
+            highs_since_anchor.append(H[i])
+            hh_anchor = max(hh_anchor, H[i])
+            # latches (HHV desde el anclaje > nivel)
+            if hh_anchor > tp1_level:
+                tp1_latch = True
+            if hh_anchor > be_level:
+                be_latch = True
+
+            stop_final = compute_stop(i)
+            hit, raw_px, reason = exit_check(i, stop_final)
+            if hit:
+                close_trade(i, raw_px, reason)
+                continue
+            # re-anclaje si vuelve a disparar B_SIGNAL intra-trade (fiel a VALUEWHEN)
+            if bool(g["B_SIGNAL"][i]):
+                set_anchor(i)
+        else:
+            if bool(g["B_SIGNAL"][i]):
+                # abrir trade
+                set_anchor(i)
+                in_pos = True
+                t_entry_i = (i + 1 if fill == "next_open" and i + 1 < n else i)
+                t_entry_px = (O[i + 1] * (1 + slip)
+                              if fill == "next_open" and i + 1 < n
+                              else C[i] * (1 + slip))
+                t_band = a_band
+                t_risk = a_eprice - a_sl_final
+                t_trigs = {t: trig_arr[t][i] for t in TRIGGERS}
+
+    # cerrar posicion abierta al final (mark-to-market en el ultimo close)
+    if in_pos:
+        ex_px = C[n - 1]
+        pnl = ex_px - t_entry_px
+        trades.append({
+            "entry_date": df["date"].iloc[t_entry_i],
+            "exit_date": df["date"].iloc[n - 1],
+            "band": t_band, "entry_px": t_entry_px, "exit_px": ex_px,
+            "risk": t_risk, "pnl": pnl,
+            "R": pnl / t_risk if t_risk and t_risk > 0 else np.nan,
+            "bars": (n - 1) - t_entry_i, "reason": "EOD_OPEN",
+            **{t: bool(t_trigs[t]) for t in TRIGGERS},
+        })
+
+    return pd.DataFrame(trades)
+
+
+# ----------------------------------------------------------------------------- #
+# 4. METRICAS
+# ----------------------------------------------------------------------------- #
+def metrics(tr):
+    if len(tr) == 0:
+        return None
+    R = tr["R"].dropna()
+    wins = R[R > 0]
+    losses = R[R <= 0]
+    gross_win = wins.sum()
+    gross_loss = -losses.sum()
+    eq = R.cumsum()
+    dd = (eq - eq.cummax()).min()
+    return {
+        "n": len(R),
+        "win_rate": len(wins) / len(R) * 100 if len(R) else 0,
+        "avg_win_R": wins.mean() if len(wins) else 0,
+        "avg_loss_R": losses.mean() if len(losses) else 0,
+        "expectancy_R": R.mean() if len(R) else 0,
+        "total_R": R.sum(),
+        "profit_factor": (gross_win / gross_loss) if gross_loss > 0 else np.inf,
+        "max_dd_R": dd if not np.isnan(dd) else 0,
+        "avg_bars": tr["bars"].mean(),
+    }
+
+
+def _row(label, m, total_R=None):
+    pf = "inf" if m["profit_factor"] == np.inf else f"{m['profit_factor']:.2f}"
+    share = f"{m['total_R'] / total_R * 100:5.0f}%" if total_R else "     "
+    return (f"  {label:<16} {m['n']:>4}  {m['win_rate']:>5.1f}%  "
+            f"{m['expectancy_R']:>+6.2f}R  {pf:>5}  {m['max_dd_R']:>+6.1f}R  "
+            f"{m['avg_bars']:>5.0f}  {share}")
+
+
+def report(tr, args, df):
+    print("\n" + "=" * 78)
+    print("  CRH V3 — REPORTE DE BACKTEST")
+    print("=" * 78)
+    print(f"  Datos      : {args.src}  ({len(df)} barras, "
+          f"{df['date'].iloc[0].date()} -> {df['date'].iloc[-1].date()})")
+    print(f"  Fill       : {args.fill}   Stop: "
+          f"{'intrabar(LOW)' if args.stop_intrabar else 'close'}   "
+          f"Slippage: {args.slippage_bps}bps")
+    if args.fill == "close":
+        print("  AVISO      : fill=close reproduce el chart pero asume entrada al cierre")
+        print("               de la senal (optimista). Re-corre con --fill next_open.")
+    print("-" * 78)
+
+    ov = metrics(tr)
+    if ov is None:
+        print("  Sin trades. Revisa datos o periodo.")
+        return
+    total_R = ov["total_R"]
+
+    hdr = "  {:<16} {:>4}  {:>6}  {:>7}  {:>5}  {:>7}  {:>5}  {:>5}".format(
+        "", "N", "WIN%", "EXP(R)", "PF", "MaxDD", "BARS", "%P&L")
+    print(hdr)
+    print(_row("GLOBAL", ov))
+
+    print("\n  --- POR BANDA (exclusivo, suma al global) ---")
+    for b in (1, 2, 3):
+        sub = tr[tr["band"] == b]
+        m = metrics(sub)
+        if m:
+            print(_row(f"Banda {b}", m, total_R))
+
+    print("\n  --- POR GATILLO (se solapan; NO suman al global) ---")
+    rows = []
+    for t in TRIGGERS:
+        sub = tr[tr[t]]
+        m = metrics(sub)
+        if m:
+            rows.append((m["total_R"], _row(t, m, total_R)))
+    for _, line in sorted(rows, reverse=True):
+        print(line)
+
+    print("\n  --- POR MOTIVO DE SALIDA ---")
+    for reason, cnt in tr["reason"].value_counts().items():
+        sub = tr[tr["reason"] == reason]
+        avg = sub["R"].mean()
+        print(f"  {reason:<16} {cnt:>4}   exp {avg:>+6.2f}R")
+
+    # robustez temporal: split cronologico in-sample / out-of-sample
+    print(f"\n  --- ROBUSTEZ: split cronologico {int(args.split*100)}/"
+          f"{int((1-args.split)*100)} ---")
+    cut = tr["entry_date"].quantile(args.split)
+    ins = metrics(tr[tr["entry_date"] <= cut])
+    oos = metrics(tr[tr["entry_date"] > cut])
+    if ins: print(_row("In-sample", ins))
+    if oos: print(_row("Out-sample", oos))
+    if ins and oos:
+        verdict = ("CONSISTENTE" if oos["expectancy_R"] > 0 and
+                   oos["expectancy_R"] > 0.4 * ins["expectancy_R"]
+                   else "DEGRADA fuera de muestra (posible overfit)")
+        print(f"  -> {verdict}")
+
+    # por año
+    print("\n  --- POR AÑO ---")
+    tr2 = tr.copy()
+    tr2["yr"] = pd.to_datetime(tr2["entry_date"]).dt.year
+    for yr, sub in tr2.groupby("yr"):
+        m = metrics(sub)
+        if m:
+            print(_row(str(yr), m))
+
+    print("=" * 78)
+    print("  Nota: R = riesgo inicial del trade (E_PRICE - SL_DURO_FINAL). "
+          "Expectancy>0 = +EV.")
+    print("=" * 78 + "\n")
+
+
+# ----------------------------------------------------------------------------- #
+# 5. MAIN
+# ----------------------------------------------------------------------------- #
+def main():
+    ap = argparse.ArgumentParser(description="Backtester del indicador CRH V3")
+    ap.add_argument("--csv", help="CSV OHLCV. Si se omite y no hay --ticker, usa sinteticos.")
+    ap.add_argument("--ticker", help="Descarga desde Yahoo (ej. NVDA, UGP, AEM). Requiere yfinance.")
+    ap.add_argument("--period", default="10y", help="Periodo para --ticker (ej. 5y, 10y, max)")
+    ap.add_argument("--fill", choices=["close", "next_open"], default="close",
+                    help="close=reproduce el chart; next_open=sin lookahead (default close)")
+    ap.add_argument("--stop_intrabar", action="store_true",
+                    help="evalua el stop contra LOW (mas conservador)")
+    ap.add_argument("--slippage_bps", type=float, default=0.0)
+    ap.add_argument("--split", type=float, default=0.7,
+                    help="fraccion in-sample para el test de robustez")
+    ap.add_argument("--out", help="guarda el ledger de trades a CSV")
+    args = ap.parse_args()
+
+    if args.csv:
+        df = load_csv(args.csv)
+        args.src = args.csv
+    elif args.ticker:
+        df = load_yfinance(args.ticker, period=args.period)
+        args.src = f"{args.ticker} (Yahoo, {args.period})"
+    else:
+        df = make_synthetic()
+        args.src = "SINTETICO (smoke test — sin valor predictivo)"
+
+    d = compute_indicators(df)
+    tr = run_state_machine(df, d, fill=args.fill,
+                           stop_intrabar=args.stop_intrabar,
+                           slip_bps=args.slippage_bps)
+    report(tr, args, df)
+
+    if args.out and len(tr):
+        tr.to_csv(args.out, index=False)
+        print(f"  Ledger guardado en {args.out}\n")
+
+
+if __name__ == "__main__":
+    main()
